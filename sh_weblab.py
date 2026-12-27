@@ -1250,6 +1250,42 @@ async def _resolve_fill_target(order: dict, team_size: int) -> int:
     return team_size
 
 
+def _gen_reason() -> str:
+    """V14 — the real reason a generation wave produced nothing.
+
+    Reads the scheduler + generator error rings so the panel log / order.error
+    says *why* (timeout / HTTP 403 / 429 / dead proxy / no lanes) instead of a
+    bare "Bot generation failed".
+    """
+    parts = []
+    try:
+        if SCHEDULER.last_error:
+            parts.append(str(SCHEDULER.last_error)[:140])
+    except Exception:
+        pass
+    try:
+        import guest_generator as _gg
+        _why = _gg.last_error_text(3)
+        if _why:
+            parts.append(_why)
+    except Exception:
+        pass
+    try:
+        import bypass_engine as _byp
+        _snap = _byp.PROXY_POOL.snapshot()
+        if _snap.get("lanes") and not _snap.get("alive"):
+            parts.append("all %s proxy lane(s) dead" % _snap.get("lanes"))
+    except Exception:
+        pass
+    out, seen = [], set()
+    for p in parts:
+        p = str(p).strip()
+        if p and p not in seen:
+            seen.add(p)
+            out.append(p)
+    return " | ".join(out)[:300]
+
+
 async def _order_worker(order: dict) -> None:
     try:
         await _ensure_scheduler()
@@ -1280,13 +1316,16 @@ async def _order_worker(order: dict) -> None:
             first = await _spawn_wave(order, first_count)
             if first:
                 break
-            _log(f"#{order['id']} first wave failed (attempt {attempt}/3) — retrying")
+            _log(f"#{order['id']} first wave failed (attempt {attempt}/3) — {_gen_reason() or 'no reason captured'}")
             await asyncio.sleep(1.5 * attempt)
         if not first:
             order["status"] = "error"
-            order["error"] = "Bot generation failed"
+            order["error"] = "Bot generation failed — %s" % (_gen_reason() or "unknown")
             _save_orders()
-            _log(f"#{order['id']} ERROR — bot generation failed")
+            _log(f"#{order['id']} ERROR — bot generation failed: {_gen_reason() or 'unknown'}")
+            _emit("order.updated", owners=[order.get("owner")] if order.get("owner") else _owners_of_guild(order.get("guild_id")),
+                  order_id=order.get("id"), guild_id=order.get("guild_id"), status="error",
+                  bots=0, target_bots=int(order.get("target_bots", 0)), error=order["error"])
             return
 
         order["status"] = "running"
@@ -1322,8 +1361,8 @@ async def _order_worker(order: dict) -> None:
             else:
                 fails += 1
                 if fails >= 3:
-                    order["error"] = "Bot generation failed"
-                    _log(f"#{order['id']} fill stopped — generation failed x{fails}")
+                    order["error"] = "Bot generation failed — %s" % (_gen_reason() or "unknown")
+                    _log(f"#{order['id']} fill stopped — generation failed x{fails}: {_gen_reason() or 'unknown'}")
                     break
                 await asyncio.sleep(2.0 * fails)
 

@@ -445,3 +445,23 @@ python3 selftest_v13.py
 
 > প্রোক্সি না দিলে V13 আগের মতোই (একই গ্লোবাল গেট) চলবে — একা VPS IP দিয়ে Garena-র
 > লিমিটের চেয়ে জোরে যাওয়া যায় না। লেন যত বেশি + মোবাইল IP, 429 তত কম।
+
+---
+
+## V14 — কেন ব্যর্থ হলো, সেটাই দেখায়
+
+`Bot generation failed` লগে কারণ ছিল না — শুধু 120s টাইমআউট। V14-এ:
+
+- `diag_gen.py` — ধাপে ধাপে ডাক্তার: env → proxy lane → DNS/TCP/TLS → HTTP handshake →
+  (`--full`) একটা আসল অ্যাকাউন্ট। `FAIL` লাইনই কারণ।
+- order লগ / `order.error`-এ এখন আসল কারণ: `generate timeout 120s (BD) | register: HTTP 403 …`
+- `scheduler.snapshot()` → `recent_errors`; `GET /api/v1/admin/gen/diag[?quick=1]`
+- dead proxy lane আর 120s হ্যাং করবে না (`lease()` ফিক্স + `SH_GEN_BUDGET`)
+- স্টার্টআপে `PROXY AUDIT: 0/5 lane(s) answer …`
+
+```bash
+python3 diag_gen.py            # প্রথমে এটাই
+python3 selftest_v14.py        # ১৯টা চেক
+```
+
+বিস্তারিত: `V14_CHANGES.md`

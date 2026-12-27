@@ -30,6 +30,20 @@ import store as _store
 
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
 
+# V14 — every generation failure reason, newest last, shared with the panel.
+LAST_ERRORS: Deque[str] = deque(maxlen=80)
+
+
+def note_last_error(msg: str) -> None:
+    try:
+        LAST_ERRORS.append("%s %s" % (time.strftime("%H:%M:%S"), str(msg)[:300]))
+    except Exception:
+        pass
+
+
+def recent_errors(n: int = 5) -> List[str]:
+    return list(LAST_ERRORS)[-max(1, int(n)):]
+
 
 def _env_int(name: str, default: int) -> int:
     try:
@@ -406,6 +420,7 @@ class OrderScheduler:
             "per_min": self.throughput_per_min(),
             "workers": GEN_WORKERS,
             "last_error": self.last_error[:120],
+            "recent_errors": recent_errors(3),
         }
 
     # ---------- internals ----------
@@ -475,9 +490,21 @@ class OrderScheduler:
                         pass
             except asyncio.TimeoutError:
                 self.last_error = f"generate timeout {int(GEN_TIMEOUT)}s ({req.region})"
+                note_last_error(self.last_error)
                 acc = None
             except Exception as e:
                 self.last_error = f"{type(e).__name__}: {e}"
+                note_last_error(self.last_error)
+                acc = None
+            if not acc:
+                # pull the real step error out of guest_generator (if importable)
+                try:
+                    import guest_generator as _gg
+                    _why = _gg.last_error_text(2)
+                except Exception:
+                    _why = ""
+                if _why and not self.last_error.startswith("generate timeout"):
+                    self.last_error = _why
             if acc:
                 self.generated += 1
                 self.done_times.append(time.time())

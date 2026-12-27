@@ -613,3 +613,42 @@ Health-check every proxy lane now (exit IP + latency); returns per-lane results.
 
 All three require an admin key (`X-API-Key` of an admin user), same as the other
 `/api/v1/admin/*` routes.
+
+---
+
+## V14 — generation diagnostics
+
+### GET `/api/v1/admin/gen/diag`
+Why the last generation attempts produced nothing. Admin key required.
+
+```json
+{
+  "ok": true,
+  "gen": {
+    "scheduler": "generate timeout 120s (BD)",
+    "steps": ["15:22:01 register: 429 error_too_many_requests (lane=BD-3 …)",
+              "15:22:01 MajorLogin: HTTP 403 (lane=BD-3)"]
+  },
+  "scheduler": {"queue": {"pending_bots": 8, "failed": 8, "recent_errors": ["…"]}},
+  "scheduler_errors": ["15:22:01 generate timeout 120s (BD)"],
+  "bypass": {"proxies": {"proxy_count": 5, "alive": 0, "last_lease_error": "all 5 proxy lane(s) dead"}}
+}
+```
+
+`?quick=1` also runs a DNS/TCP/TLS test against the four Garena hosts (adds ~5s).
+
+`GET /api/v1/health` gained a `gen_errors` object with the same information
+(`{"scheduler": "...", "steps": [...]}`), so a monitor can watch it.
+
+Order objects now carry the reason in `error`:
+
+```json
+{"id": 1, "status": "error",
+ "error": "Bot generation failed — generate timeout 120s (BD) | register: HTTP 403 Forbidden (lane=BD-3 …)"}
+```
+
+Offline doctor (no account created):
+
+```bash
+python3 diag_gen.py [--full] [--json] [--no-proxy] [--region BD]
+```

@@ -313,6 +313,7 @@ class ProxyPool:
         self._loaded_once = False
         self._watchdog = None
         self._watchdog_stop = threading.Event()
+        self.last_lease_error = ""
 
     # ------------------------------------------------------------------ load
     def _build_lane(self, region: str, url: str) -> ProxyLane:
@@ -462,11 +463,24 @@ class ProxyPool:
 
         ready = [l for l in cands if l.ready_at(now)]
         if not ready:
-            # everything benched: take the one that wakes up first and wait
-            candidate = min(cands, key=lambda l: l.banned_until)
-            wait = max(0.0, min(30.0, candidate.banned_until - now))
+            # V14 — separate "benched for a while" from "permanently dead".
+            # Before this, a pool of dead proxies fell through to a dead lane and
+            # every generation hung until the 120s watchdog: the panel only said
+            # "Bot generation failed".
+            live = [l for l in cands if getattr(l, "alive", True)]
+            if not live:
+                self.last_lease_error = "all %d proxy lane(s) dead" % len(cands)
+                if required:
+                    raise RuntimeError(self.last_lease_error)
+                lane = self.direct
+                with self._lock:
+                    lane.inflight += 1
+                    lane.last_used = now
+                return lane
+            candidate = min(live, key=lambda l: l.banned_until)
+            wait = max(0.0, min(5.0, candidate.banned_until - now))
             time.sleep(wait)
-            ready = [l for l in cands if l.ready_at()] or [candidate]
+            ready = [l for l in live if l.ready_at()] or [candidate]
 
         ready.sort(key=lambda l: (l.inflight, l.latency or 0.0, l.fails * 0.5,
                                   self._seed.random()))
@@ -621,6 +635,7 @@ class ProxyPool:
             "ready": sum(1 for l in lanes if l.ready_at(now)),
             "inflight": sum(l.inflight for l in lanes),
             "direct_fallback": not lanes,
+            "last_lease_error": self.last_lease_error,
             "storm": self.brake.snapshot(),
             "lanes": [l.snapshot() for l in lanes][:80],
         }

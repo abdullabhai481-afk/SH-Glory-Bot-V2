@@ -19,6 +19,7 @@ import sys
 import uuid
 import threading
 from datetime import datetime, timezone
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, Optional, List, Any, Tuple
 from urllib.parse import quote
@@ -60,6 +61,58 @@ except Exception:  # standalone use (python guest_generator.py)
             time.sleep(max(1.0, float(cooldown or 0.0)))
 
     REG_GATE = _LiteGate()
+
+
+# ==============================================================================
+#  V14 — ERROR RECORDING (why a generation really failed)
+# ==============================================================================
+#  Before this, every failed step was swallowed by a bare `except: continue`,
+#  so the panel could only show "Bot generation failed" with no reason at all.
+#  Now each failed step is stored with its name + last_error, and the panel,
+#  the scheduler and diag_gen.py can all show exactly where it broke.
+GEN_ERRORS: "deque" = deque(maxlen=120)
+_ERRORS_LOCK = threading.Lock()
+
+
+def note_error(msg: str) -> None:
+    """Record one generation failure reason (keeps the newest 120)."""
+    try:
+        line = "%s %s" % (time.strftime("%H:%M:%S"), str(msg)[:300])
+        with _ERRORS_LOCK:
+            GEN_ERRORS.append(line)
+        _trace(line)
+    except Exception:
+        pass
+
+
+def last_errors(n: int = 5) -> List[str]:
+    with _ERRORS_LOCK:
+        return list(GEN_ERRORS)[-max(1, int(n)):]
+
+
+def last_error_text(n: int = 3) -> str:
+    """Short de-duplicated digest used in the panel log / order.error."""
+    errs = last_errors(n)
+    if not errs:
+        return ""
+    seen, out = set(), []
+    for e in errs:
+        body = str(e).split(" ", 1)[-1]
+        if body in seen:
+            continue
+        seen.add(body)
+        out.append(body)
+    return " | ".join(out)[:260]
+
+
+def _trace(msg: str) -> None:
+    if str(os.environ.get("SH_TRACE", "")).strip().lower() in ("1", "true", "yes", "on"):
+        try:
+            sys.stderr.write("[gen] %s\n" % msg)
+            sys.stderr.flush()
+        except Exception:
+            pass
+
 
 # ==================== CONFIG ====================
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -1030,6 +1083,26 @@ class AccountGenerator:
                 lane = None
         api = GarenaClient(session, lane=lane)
 
+        # V14 — per-account time budget. Before this, a slow/limited flow just ran
+        # until the scheduler's hard 120s timeout killed it, and the panel had no
+        # idea why. Now it bails out early with a real reason.
+        try:
+            _budget = float(os.environ.get("SH_GEN_BUDGET", "95") or 95)
+        except Exception:
+            _budget = 95.0
+        _deadline = time.time() + max(30.0, _budget)
+
+        def _expired(step: str) -> bool:
+            if time.time() <= _deadline:
+                return False
+            note_error("%s: time budget %.0fs exceeded (lane=%s)" % (
+                step, _budget, getattr(lane, "label", "direct")))
+            return True
+
+        _lane_label = getattr(lane, "label", "direct")
+        _trace("start uid-less flow region=%s lane=%s" % (canonical_region(region), _lane_label))
+        _err_start = len(GEN_ERRORS)
+
         def _gd(rj, k):
             if not rj:
                 return None
@@ -1051,19 +1124,27 @@ class AccountGenerator:
                 password = custom_password or generate_password()
 
                 # 1. Guest Registration
+                if _expired("register"):
+                    break
                 uid = api.register_account(password, gop_url, app_version, status_cb=callback, region=eff_region)
                 if not uid:
                     if callback and api.last_error:
                         callback(f"[WARN] {api.last_error}")
+                    note_error("register: %s (lane=%s gop=%s)" % (
+                        api.last_error or "no uid returned", _lane_label, gop_url))
                     if "429" in api.last_error:
                         break
                     continue
+                _trace("registered uid=%s" % uid)
 
                 # 2. Token Grant
+                if _expired("token:grant"):
+                    break
                 tok = api.grant_token(uid, password, gop_url, app_version, region=eff_region)
                 if not tok:
                     if callback and api.last_error:
                         callback(f"[WARN] {api.last_error}")
+                    note_error("token:grant: %s (lane=%s)" % (api.last_error or "no token", _lane_label))
                     continue
 
                 open_id = tok["open_id"]
@@ -1101,13 +1182,18 @@ class AccountGenerator:
                     }
 
                 # 3. Payloads & MajorRegister
+                if _expired("MajorRegister"):
+                    break
                 nick = str(custom_name).strip() if custom_name else generate_random_name(prefix)
                 mreg_nick = api.major_register(release_v, access_token, open_id, nick, Config.GAME_VERSION, login_url, lang, prefix=prefix)
                 if not mreg_nick:
                     if callback and api.last_error:
                         callback(f"[WARN] {api.last_error}")
+                    note_error("MajorRegister: %s (lane=%s host=%s)" % (
+                        api.last_error or "empty response", _lane_label, login_url))
                     continue
                 nick = mreg_nick
+                _trace("major register ok nick=%s" % nick)
 
                 eff_rel = release_v or "OB56"
                 eff_gv = Config.GAME_VERSION
@@ -1139,6 +1225,7 @@ class AccountGenerator:
                 if not res_json:
                     if callback and api.last_error:
                         callback(f"[WARN] {api.last_error}")
+                    note_error("MajorLogin: %s (lane=%s)" % (api.last_error or "empty response", _lane_label))
                     continue
 
                 jwt_token = _gd(res_json, 8)
@@ -1146,6 +1233,7 @@ class AccountGenerator:
                 account_id = _gd(res_json, 1)
 
                 if not jwt_token:
+                    note_error("MajorLogin: no jwt in response (lane=%s)" % _lane_label)
                     continue
 
                 # Region selection if server_url not yet returned
@@ -1176,6 +1264,7 @@ class AccountGenerator:
                         pass
 
                 if not server_url_raw:
+                    note_error("MajorLogin: no server_url (lane=%s)" % _lane_label)
                     continue
                 if eff_region == "IND" and ("client.ind.freefiremobile.com" in str(server_url_raw) or "ppmainecoonghj.com" in str(server_url_raw)):
                     server_url_raw = "https://clientbp.freefireind.in"
@@ -1319,7 +1408,9 @@ class AccountGenerator:
                     _byp.PROXY_POOL.release(lane)
                 return record
 
-            except Exception:
+            except Exception as _exc:
+                note_error("flow exception: %s: %s (lane=%s)" % (
+                    type(_exc).__name__, str(_exc)[:160], _lane_label))
                 time.sleep(0.1)
 
         try:
@@ -1328,6 +1419,8 @@ class AccountGenerator:
             pass
         if _byp is not None and lane is not None:
             _byp.PROXY_POOL.release(lane)
+        if len(GEN_ERRORS) == _err_start:
+            note_error("no account produced, no error captured (lane=%s region=%s)" % (_lane_label, eff_region))
         return None
 
     @classmethod

@@ -33,7 +33,7 @@ import bot_stock as BOT_STOCK
 import store
 
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
-VERSION = "3.2.0"
+VERSION = "3.4.0"   # V17
 SERVICE = "SH WEBLAB API"
 
 DEFAULT_HOST = os.environ.get("SH_API_HOST", "0.0.0.0")
@@ -634,6 +634,7 @@ async def api_health(request: web.Request) -> web.Response:
         "order_slots": {"used": active, "total": core.MAX_ORDER_SLOTS},
         "scheduler": _scheduler_safe(),
         "bypass": _bypass_brief(),
+        "gen_errors": _gen_errors_safe(),
     })
 
 
@@ -1430,6 +1431,47 @@ async def api_admin_bypass_check(request: web.Request) -> web.Response:
     return _json({"ok": True, "check": res, "bypass": _bypass_safe()})
 
 
+def _gen_errors_safe(n: int = 3) -> dict:
+    """V14 — why the last generation attempts failed (panel + health)."""
+    out: dict = {"scheduler": "", "steps": []}
+    try:
+        out["scheduler"] = str(core.SCHEDULER.last_error or "")[:200]
+    except Exception:
+        pass
+    try:
+        import guest_generator as _gg
+        out["steps"] = _gg.last_errors(n)
+    except Exception:
+        pass
+    return out
+
+
+async def api_admin_gen_diag(request: web.Request) -> web.Response:
+    """GET /api/v1/admin/gen/diag — what breaks bot generation, right now.
+
+    `?quick=1` also tests DNS/TCP/TLS to the four Garena hosts (a few seconds).
+    """
+    _deny = _require_admin(request)
+    if _deny is not None:
+        return _deny
+    out: dict = {"ok": True, "gen": _gen_errors_safe(10), "scheduler": _scheduler_safe()}
+    try:
+        import scheduler as _sch
+        out["scheduler_errors"] = _sch.recent_errors(6)
+    except Exception:
+        out["scheduler_errors"] = []
+    out["bypass"] = _bypass_safe()
+    if str(request.query.get("quick", "0")).lower() in ("1", "true", "yes", "on"):
+        try:
+            import diag_gen
+            out["hosts"] = await asyncio.to_thread(
+                lambda: [diag_gen._tcp_tls(h, p) for _n, h, p in diag_gen.HOSTS]
+            )
+        except Exception as e:
+            out["hosts_error"] = str(e)
+    return _json(out)
+
+
 def _scheduler_safe() -> dict:
     try:
         return core.scheduler_stats()
@@ -1759,12 +1801,34 @@ async def api_ws(request: web.Request) -> web.WebSocketResponse:
 
 
 # ------------------------- APP FACTORY -------------------------
+async def _proxy_audit(lane_count: int) -> None:
+    """V14 — one health pass at boot so the log says if lanes are dead."""
+    try:
+        import bypass_engine as _byp
+        await asyncio.sleep(3.0)
+        res = await asyncio.to_thread(_byp.PROXY_POOL.check_all)
+        alive = int(res.get("alive") or 0)
+        if alive == 0:
+            core._log(f"PROXY AUDIT: 0/{lane_count} lane(s) answer -> bot generation cannot work. "
+                      f"Run: python3 diag_gen.py")
+        else:
+            core._log(f"proxy audit: {alive}/{lane_count} lane(s) alive")
+    except Exception as e:
+        core._log(f"proxy audit skipped: {e}")
+
+
 async def _on_startup(application: web.Application) -> None:
     try:
         import bypass_engine as _byp
         n = await asyncio.to_thread(_byp.init_proxies, None, True)
         if n:
             core._log(f"bypass engine: {n} proxy lane(s) loaded")
+            # V14 — tell the operator right away when every lane is unusable,
+            # instead of letting every order die with "Bot generation failed".
+            application["proxy_audit_task"] = asyncio.create_task(_proxy_audit(n))
+        else:
+            core._log("bypass engine: NO proxy lanes -> requests leave from the VPS IP "
+                      "(403/429 is expected); add lanes in proxies.txt")
     except Exception as e:
         core._log(f"bypass engine init skipped: {e}")
     core._load_orders()
@@ -1852,6 +1916,7 @@ def build_app() -> web.Application:
     r.add_get("/api/v1/admin/bypass", api_admin_bypass)
     r.add_route("POST", "/api/v1/admin/bypass/reload", api_admin_bypass_reload)
     r.add_route("POST", "/api/v1/admin/bypass/check", api_admin_bypass_check)
+    r.add_get("/api/v1/admin/gen/diag", api_admin_gen_diag)
 
     r.add_get("/api/v1/admin/orders", api_admin_orders)
     r.add_get("/api/v1/admin/guilds", api_admin_guilds)
