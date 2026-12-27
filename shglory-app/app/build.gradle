@@ -1,0 +1,53 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+    id 'com.chaquo.python'
+}
+def appKey = System.getenv('APP_KEY') ?: ''
+if (appKey.length() != 64) throw new GradleException('APP_KEY secret missing')
+android {
+    namespace 'com.shglory.sourovhassan'
+    compileSdk 36
+    defaultConfig {
+        applicationId 'com.shglory.sourovhassan'
+        minSdk 26
+        targetSdk 34
+        versionCode 2
+        versionName '2.0'
+        ndk { abiFilters 'arm64-v8a', 'armeabi-v7a' }
+        buildConfigField 'String', 'APP_KEY', "\"${appKey}\""
+        buildConfigField 'String', 'ENGINE_REPO', "\"${System.getenv('GITHUB_REPOSITORY')}\""
+        buildConfigField 'String', 'ENGINE_SHA', "\"${System.getenv('GITHUB_SHA')}\""
+    }
+    buildTypes {
+        // test build installs next to the current app
+        debug { applicationIdSuffix '.test' }
+    }
+    buildFeatures { buildConfig true }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+kotlin { jvmToolchain(17) }
+chaquopy {
+    defaultConfig {
+        version = "3.11"
+        pip {
+            options "--prefer-binary"
+            install "aiohttp>=3.9.0"
+            install "httpx>=0.25.0"
+            install "requests>=2.31.0"
+            install "pycryptodome"
+            install "protobuf>=6.30"
+            install "protobuf-decoder>=0.2.0"
+            install "colorama>=0.4.6"
+            install "google-play-scraper>=1.2.4"
+            install "urllib3>=2.0.0"
+        }
+    }
+}
+dependencies {
+    implementation 'androidx.webkit:webkit:1.12.1'
+    implementation 'androidx.swiperefreshlayout:swiperefreshlayout:1.1.0'
+}
