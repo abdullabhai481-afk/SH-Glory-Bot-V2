@@ -465,3 +465,37 @@ python3 selftest_v14.py        # ১৯টা চেক
 ```
 
 বিস্তারিত: `V14_CHANGES.md`
+
+---
+
+## V18 — `429 error_too_many_requests` মানে IP ব্লক, কোডের বাগ না
+
+লগে `lane=http://?:` দেখলে বুঝবে `proxies.txt` খালি — সব ওয়ার্কার একটাই IP দিয়ে
+যাচ্ছে, আর Garena সেই IP-কে `429 {"code":1006,"error":"error_too_many_requests"}`
+দিচ্ছে। V18-এ:
+
+- **একটা IP-লেভেল ব্রেকার**: direct lane-এ 429 খেলে পুরো পুল থেমে যায়
+  (backoff 30s → 60 → 120 → 240 → 300, `SH_DIRECT_COOLDOWN_BASE/MAX`)।
+  আগে প্রতি ওয়ার্কার আলাদা ১৮s ঘুমিয়ে আবার 429 খেত, একটা order-এর ৩টা wave
+  ৪০ সেকেন্ডেই শেষ হয়ে যেত।
+- direct 429 হলে flow সাথে সাথে থামে (৩ বার রিট্রাই করে বাজেট নষ্ট করে না)।
+- `SH_DIRECT_MIN_GAP=6` — এক IP-তে রেজিস্টারের মিনিমাম গ্যাপ।
+- wave / fill লুপ এখন কোডাউনটাইম শেষ হওয়া পর্যন্ত অপেক্ষা করে
+  (`SH_WAVE_WAIT_MAX=300`), লগে লেখে: `#1 IP rate-limited (429) — waiting 30s`.
+- `diag_gen.py` STAGE 4-এ এখন **সাইন করা** `guest:register` প্রোব দেয় (আগের খালি
+  বডির প্রোব সবসময় 400 দিত, 429 কখনো দেখাত না)।
+- `/api/v1/health` ও `/api/v1/admin/bypass`-এ `direct_cooldown`, `direct_limited`;
+  `VERSION = 3.5.0`.
+
+```bash
+cp proxies.txt.example proxies.txt   # আসল 4G/residential লেন বসাও
+python3 bypass_engine.py --check
+python3 diag_gen.py                  # STAGE 4 "signed guest:register" 200 না 429?
+python3 selftest_v18.py              # ১৩টা চেক
+```
+
+**বাস্তবে মাপা (প্রোক্সি ছাড়া):** ~0.4s ফাঁক দিয়ে ৫টা 200, তারপর 429 — এবং
+সেই 429 ৩ মিনিটের বেশি স্থায়ী হয়। মানে IP বদল না করলে কোড বদলে কিছু
+হবে না — `proxies.txt`-এ লেন দিলেই সাথে সাথে কাজ করে।
+
+বিস্তারিত: `V18_CHANGES.md`

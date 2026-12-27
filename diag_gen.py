@@ -248,6 +248,54 @@ def stage_http(region: str, use_proxy: bool) -> None:
     except Exception as e:
         _fail("MajorLogin request", "%s: %s" % (type(e).__name__, e))
 
+    # 4d: V18 — signed guest:register probe. The empty-body probe above always
+    # answers 400, so it never showed the 429 that actually breaks generation.
+    try:
+        import hashlib
+        import hmac
+        import json as _json
+        import random as _random
+        import string as _string
+        import guest_generator as _gg
+        _pw = "Sh" + "".join(_random.choices(_string.ascii_letters + _string.digits, k=10))
+        _body = {"app_id": _gg.Config.APP_ID, "client_type": 2, "password": _pw, "source": 2}
+        _ds = _json.dumps(_body, separators=(",", ":"))
+        _sig = hmac.new(_gg.Config.API_SECRET_KEY.encode(), _ds.encode(), hashlib.sha256).hexdigest()
+        _hdr = {
+            "Host": "100067.connect.garena.com",
+            "Accept": "application/json",
+            "Content-Type": "application/json; charset=utf-8",
+            "User-Agent": "GarenaMSDK/4.0.44(samsung SM-E135F;Android 14;en;BD;app 1.135.3 2019121489;)",
+            "Authorization": "Signature " + _sig,
+        }
+        t0 = time.time()
+        r = requests.post("https://100067.connect.garena.com/api/v2/oauth/guest:register",
+                          headers=_hdr, data=_ds, timeout=15, verify=False,
+                          proxies=proxies or {})
+        dt = time.time() - t0
+        _short = (r.text or "")[:120].replace("\n", " ")
+        if r.status_code == 200:
+            _pass("signed guest:register", "HTTP 200 in %.2fs · %s" % (dt, _short))
+        elif r.status_code == 429:
+            _fail("signed guest:register 429",
+                  "this exit IP is rate-limited now — add proxies or wait")
+        else:
+            _warn("signed guest:register", "HTTP %s · %s" % (r.status_code, _short))
+    except Exception as e:
+        _warn("signed guest:register", "%s: %s" % (type(e).__name__, e))
+
+    # 4e: V18 — is the direct-IP breaker currently holding requests?
+    try:
+        import bypass_engine as _byp
+        _left = _byp.PROXY_POOL.direct_cooldown_left()
+        if _left > 0:
+            _warn("direct IP breaker", "blocked for another %.0fs (429 seen %d time(s))"
+                  % (_left, _byp.PROXY_POOL.direct_limited))
+        else:
+            _pass("direct IP breaker", "open (429 seen %d time(s))" % _byp.PROXY_POOL.direct_limited)
+    except Exception as e:
+        _warn("direct IP breaker", e)
+
 
 # ------------------------------------------------------------------ STAGE 5
 def stage_full(region: str) -> None:

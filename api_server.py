@@ -33,7 +33,7 @@ import bot_stock as BOT_STOCK
 import store
 
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
-VERSION = "3.4.0"   # V17
+VERSION = "3.5.0"   # V18
 SERVICE = "SH WEBLAB API"
 
 DEFAULT_HOST = os.environ.get("SH_API_HOST", "0.0.0.0")
@@ -1376,6 +1376,8 @@ def _bypass_brief() -> dict:
             "proxy_count": snap.get("proxy_count", 0),
             "ready": snap.get("ready", 0),
             "direct_fallback": snap.get("direct_fallback", True),
+            "direct_cooldown": snap.get("direct_cooldown", 0.0),
+            "direct_limited": snap.get("direct_limited", 0),
             "storm_paused": snap.get("storm", {}).get("paused_for", 0.0),
         }
     except Exception:

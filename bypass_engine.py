@@ -238,6 +238,10 @@ class ProxyLane:
 
     @property
     def label(self) -> str:
+        # V18 — the direct lane has an empty url; before this it printed as
+        # "http://?:" in every log line, which told nobody anything.
+        if self.id == "direct" or not self.url:
+            return "direct"
         try:
             p = urlparse(self.url)
             host = p.hostname or "?"
@@ -298,6 +302,15 @@ def _parse_proxy_line(line: str) -> Optional[Tuple[str, str]]:
     return region, s
 
 
+class IpCooldown(RuntimeError):
+    """V18 — raised by ProxyPool.lease() when the only exit is the direct IP
+    and Garena is still rate-limiting it. `left` = seconds remaining."""
+
+    def __init__(self, left: float):
+        self.left = float(left)
+        super().__init__("direct IP rate-limited (429), cooldown %.0fs" % self.left)
+
+
 class ProxyPool:
     def __init__(self, brake: Optional[StormBrake] = None):
         self.brake = brake or StormBrake(
@@ -314,6 +327,14 @@ class ProxyPool:
         self._watchdog = None
         self._watchdog_stop = threading.Event()
         self.last_lease_error = ""
+        # V18 — IP-level breaker for the direct lane. With no proxies every
+        # worker shares ONE exit IP, so a 429 is not "this lane is slow", it is
+        # "the whole box is blocked". Before this, each worker kept retrying on
+        # its own and an order burned all 3 waves in ~40s, every one of them
+        # hitting 429 again. Now the whole process waits out the block.
+        self.direct_blocked_until = 0.0
+        self.direct_limited = 0
+        self.direct_consec = 0
 
     # ------------------------------------------------------------------ load
     def _build_lane(self, region: str, url: str) -> ProxyLane:
@@ -445,6 +466,38 @@ class ProxyPool:
             except Exception:
                 pass
 
+    # ---- V18: direct-IP breaker helpers -------------------------------
+    def direct_cooldown_left(self) -> float:
+        return max(0.0, self.direct_blocked_until - time.time())
+
+    def note_direct_429(self, retry_after: float = 0.0) -> float:
+        """Record a 429 on the direct IP. Backoff doubles per consecutive hit."""
+        with self._lock:
+            self.direct_limited += 1
+            self.direct_consec += 1
+            base = _env_float("SH_DIRECT_COOLDOWN_BASE", 30.0)
+            cap = _env_float("SH_DIRECT_COOLDOWN_MAX", 300.0)
+            wait = min(cap, base * (2 ** min(4, self.direct_consec - 1)))
+            if retry_after:
+                wait = max(wait, min(cap, float(retry_after)))
+            self.direct_blocked_until = max(self.direct_blocked_until,
+                                            time.time() + wait)
+            return wait
+
+    def note_direct_ok(self) -> None:
+        with self._lock:
+            self.direct_consec = 0
+
+    def _lease_direct(self) -> ProxyLane:
+        left = self.direct_cooldown_left()
+        if left > 0:
+            raise IpCooldown(left)
+        lane = self.direct
+        with self._lock:
+            lane.inflight += 1
+            lane.last_used = time.time()
+        return lane
+
     def lease(self, region: str = "") -> ProxyLane:
         """Pick the best ready lane. Least in-flight, then fastest, then random."""
         self._ensure_loaded()
@@ -455,11 +508,7 @@ class ProxyPool:
         if not cands:
             if required:
                 raise RuntimeError("no proxy lanes available (SH_PROXY_REQUIRED=1)")
-            lane = self.direct
-            with self._lock:
-                lane.inflight += 1
-                lane.last_used = now
-            return lane
+            return self._lease_direct()
 
         ready = [l for l in cands if l.ready_at(now)]
         if not ready:
@@ -472,11 +521,7 @@ class ProxyPool:
                 self.last_lease_error = "all %d proxy lane(s) dead" % len(cands)
                 if required:
                     raise RuntimeError(self.last_lease_error)
-                lane = self.direct
-                with self._lock:
-                    lane.inflight += 1
-                    lane.last_used = now
-                return lane
+                return self._lease_direct()
             candidate = min(live, key=lambda l: l.banned_until)
             wait = max(0.0, min(5.0, candidate.banned_until - now))
             time.sleep(wait)
@@ -502,6 +547,7 @@ class ProxyPool:
         if lane is None:
             return
         now = time.time()
+        is_direct = getattr(lane, "id", "") == "direct"
         if status == 429 or (not ok and status == 429):
             with self._lock:
                 lane.limited += 1
@@ -511,6 +557,9 @@ class ProxyPool:
                 cool = max(retry_after or 0.0, min(60.0, 4.0 + 2.0 * lane.consec_fails))
                 lane.banned_until = max(lane.banned_until, now + cool)
             lane.gate.rate_limited(cool)
+            if is_direct:
+                # V18 — the single shared IP is blocked: freeze the whole box
+                self.note_direct_429(retry_after)
             return
         if ok:
             with self._lock:
@@ -519,6 +568,8 @@ class ProxyPool:
                 lane.last_error = ""
             lane.gate.success()
             self.brake.note(True)
+            if is_direct:
+                self.note_direct_ok()
             return
         # hard failure (connect / timeout / bad exit)
         with self._lock:
@@ -635,6 +686,9 @@ class ProxyPool:
             "ready": sum(1 for l in lanes if l.ready_at(now)),
             "inflight": sum(l.inflight for l in lanes),
             "direct_fallback": not lanes,
+            "direct_cooldown": round(self.direct_cooldown_left(), 1),
+            "direct_limited": self.direct_limited,
+            "direct_consec": self.direct_consec,
             "last_lease_error": self.last_lease_error,
             "storm": self.brake.snapshot(),
             "lanes": [l.snapshot() for l in lanes][:80],

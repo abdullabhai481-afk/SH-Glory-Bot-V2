@@ -700,6 +700,21 @@ class GarenaClient:
         sig = hmac.new(Config.API_SECRET_KEY.encode(), data_str.encode(), hashlib.sha256).hexdigest()
 
         gate = self.gate
+        # V18 — one IP for everything: keep a minimum gap between registers so
+        # a burst of workers does not trip the IP limit on its own.
+        # (measured: ~10 registers in a short window, then 429 — so 6s apart)
+        if getattr(self.lane, "id", "") == "direct":
+            try:
+                _direct_gap = float(os.environ.get("SH_DIRECT_MIN_GAP", "6") or 6)
+            except Exception:
+                _direct_gap = 6.0
+            try:
+                if _direct_gap > float(getattr(gate, "min_gap", 0.0)):
+                    gate.min_gap = _direct_gap
+                if _direct_gap > float(getattr(gate, "gap", 0.0)):
+                    gate.gap = _direct_gap
+            except Exception:
+                pass
         for att in range(retries):
             # SH WEBLAB V13 — per-lane adaptive gate (falls back to the shared one)
             gate.acquire()
@@ -742,6 +757,17 @@ class GarenaClient:
                     self.last_error = f"429 error_too_many_requests (cooldown {wait_s:.0f}s)"
                     if status_cb:
                         status_cb(f"[429 RATE LIMIT] Garena temporary limit, backing off {wait_s:.0f}s...")
+                    # V18 — on the direct IP the block is at IP level: retrying
+                    # inside this flow only burns the time budget. Leave now,
+                    # the pool's direct cooldown decides when to try again.
+                    if getattr(self.lane, "id", "") == "direct":
+                        left = 0.0
+                        try:
+                            left = _byp.PROXY_POOL.direct_cooldown_left()
+                        except Exception:
+                            pass
+                        self.last_error += " [IP blocked %.0fs]" % left if left else ""
+                        return None
                     continue
                 else:
                     self.last_error = f"guest:register HTTP {resp.status_code}: {resp.text[:120]}"
@@ -1076,6 +1102,11 @@ class AccountGenerator:
             try:
                 lane = _byp.PROXY_POOL.lease(canonical_region(region))
             except Exception as _e:
+                # V18 — direct IP is in a 429 cooldown: do not fire another
+                # request now (it would only extend the block), report why.
+                if type(_e).__name__ == "IpCooldown" or "rate-limited (429)" in str(_e):
+                    note_error("register: %s (lane=direct)" % _e)
+                    return None
                 # SH_PROXY_REQUIRED=1 and no lane -> do NOT leak the VPS IP,
                 # just fail this attempt (the caller retries later).
                 if "required" in str(_e).lower():

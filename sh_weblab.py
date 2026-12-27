@@ -1089,6 +1089,15 @@ async def _spawn_wave(order: dict, count: int) -> int:
     """
     if count <= 0:
         return 0
+    # V18 — never fire a wave while the direct IP is still in a 429 cooldown.
+    _left = _ip_cooldown_left()
+    if _left > 0:
+        try:
+            _cap = float(os.environ.get("SH_WAVE_WAIT_MAX", "300") or 300)
+        except Exception:
+            _cap = 300.0
+        _log(f"#{order.get('id')} IP rate-limited (429) — wave waits {min(_left, _cap):.0f}s")
+        await asyncio.sleep(min(_left, _cap))
     await _ensure_scheduler()
     region = _normalize_region(order["region"])
     guild_id = str(order["guild_id"])
@@ -1275,6 +1284,9 @@ def _gen_reason() -> str:
         _snap = _byp.PROXY_POOL.snapshot()
         if _snap.get("lanes") and not _snap.get("alive"):
             parts.append("all %s proxy lane(s) dead" % _snap.get("lanes"))
+        # V18 — the panel now says the real cause out loud
+        if not _snap.get("proxy_count") and _snap.get("direct_limited"):
+            parts.append("no proxy lane: direct IP was 429-limited (add proxies.txt)")
     except Exception:
         pass
     out, seen = [], set()
@@ -1284,6 +1296,34 @@ def _gen_reason() -> str:
             seen.add(p)
             out.append(p)
     return " | ".join(out)[:300]
+
+
+def _ip_cooldown_left() -> float:
+    """V18 — seconds left on the direct-IP 429 breaker (0 when not blocked)."""
+    try:
+        import bypass_engine as _byp
+        return float(_byp.PROXY_POOL.direct_cooldown_left())
+    except Exception:
+        return 0.0
+
+
+async def _wait_ip_cooldown(order: dict) -> bool:
+    """V18 — the box has no proxy lanes, so a 429 blocks everything.
+
+    Before this a failed wave was retried 1.5s later, which hit the same 429
+    again and burned all 3 waves in ~40 seconds. Now we wait the block out.
+    """
+    left = _ip_cooldown_left()
+    if left <= 0:
+        return False
+    try:
+        cap = float(os.environ.get("SH_WAVE_WAIT_MAX", "300") or 300)
+    except Exception:
+        cap = 300.0
+    wait = min(left, cap)
+    _log(f"#{order.get('id')} IP rate-limited (429) — waiting {wait:.0f}s before the next wave")
+    await asyncio.sleep(wait)
+    return True
 
 
 async def _order_worker(order: dict) -> None:
@@ -1317,6 +1357,8 @@ async def _order_worker(order: dict) -> None:
             if first:
                 break
             _log(f"#{order['id']} first wave failed (attempt {attempt}/3) — {_gen_reason() or 'no reason captured'}")
+            if await _wait_ip_cooldown(order):
+                continue
             await asyncio.sleep(1.5 * attempt)
         if not first:
             order["status"] = "error"
@@ -1364,6 +1406,9 @@ async def _order_worker(order: dict) -> None:
                     order["error"] = "Bot generation failed — %s" % (_gen_reason() or "unknown")
                     _log(f"#{order['id']} fill stopped — generation failed x{fails}: {_gen_reason() or 'unknown'}")
                     break
+                if await _wait_ip_cooldown(order):
+                    fails = 0
+                    continue
                 await asyncio.sleep(2.0 * fails)
 
         # V12: saved pairing -> the admin's teams are applied automatically so the
