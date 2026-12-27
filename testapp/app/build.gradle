@@ -1,0 +1,33 @@
+plugins {
+    id 'com.android.application'
+    id 'com.chaquo.python'
+}
+android {
+    namespace 'com.shglory.enginetest'
+    compileSdk 36
+    defaultConfig {
+        applicationId 'com.shglory.enginetest'
+        minSdk 26
+        targetSdk 34
+        versionCode 1
+        versionName '1.0'
+        ndk { abiFilters 'arm64-v8a', 'armeabi-v7a' }
+    }
+}
+chaquopy {
+    defaultConfig {
+        version = "3.11"
+        pip {
+            options "--prefer-binary"
+            install "aiohttp>=3.9.0"
+            install "httpx>=0.25.0"
+            install "requests>=2.31.0"
+            install "pycryptodome"
+            install "protobuf>=6.30"
+            install "protobuf-decoder>=0.2.0"
+            install "colorama>=0.4.6"
+            install "google-play-scraper>=1.2.4"
+            install "urllib3>=2.0.0"
+        }
+    }
+}
