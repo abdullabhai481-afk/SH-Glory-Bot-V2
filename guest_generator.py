@@ -30,6 +30,14 @@ import urllib3
 import store as _store
 import socket
 
+# SH WEBLAB — V13 bypass engine (proxy pool + per-lane gate + device pool)
+try:
+    import bypass_engine as _byp
+except Exception:  # pragma: no cover - standalone fallback
+    class _NoBypass:
+        pass
+    _byp = None
+
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 try:
     import urllib3.util.connection as _u3_conn
@@ -498,6 +506,28 @@ def build_login_and_data_payloads(
         102: _FIELD_102_BYTES,
         108: FIELD_22,
     })
+    # SH WEBLAB V13 — actually apply the generated fingerprint on top of the
+    # hardcoded profile (before this, device_profile was accepted but ignored,
+    # so every account looked like the same SM-E135F).
+    if device_profile:
+        try:
+            if _byp is not None:
+                _byp.apply_device_to_profile(major_login, device_profile)
+            else:
+                _dp = device_profile
+                if _dp.get("model"):
+                    major_login[25] = _dp.get("model")
+                if _dp.get("system_software"):
+                    major_login[8] = _dp.get("system_software")
+                if _dp.get("gpu_renderer"):
+                    major_login[17] = _dp.get("gpu_renderer")
+                if _dp.get("gpu_version"):
+                    major_login[18] = _dp.get("gpu_version")
+        except Exception:
+            pass
+    major_login[19] = device_id
+    major_login[20] = client_ip
+
     if reg_upper == "IND":
         major_login[57] = "dd9d4c174e0472d34b7fd34bd5924bc9"
         major_login[73] = 3
@@ -521,25 +551,62 @@ def build_login_and_data_payloads(
 
 
 class GarenaClient:
-    def __init__(self, session: Optional[requests.Session] = None):
+    def __init__(self, session: Optional[requests.Session] = None,
+                 lane: Any = None):
         self.session = session or requests.Session()
+        self.lane = lane                       # bypass_engine.ProxyLane (or None)
+        self.proxy = (getattr(lane, "url", "") or "") if lane is not None else ""
+        if self.proxy:
+            try:
+                self.session.trust_env = False
+                self.session.proxies.update({"http": self.proxy, "https": self.proxy})
+            except Exception:
+                pass
         self.last_error = ""
         self.last_not_found = False
         self._hx = None
         self._hx_lock = threading.Lock()
+
+    # SH WEBLAB V13 — pacing comes from THIS lane's gate when one is bound,
+    # so 20 proxies = 20 independent paces instead of one shared queue.
+    @property
+    def gate(self):
+        # No proxy bound (direct IP) -> keep using the one shared REG_GATE so
+        # scheduler stats and the global pace stay exactly as before V13.
+        try:
+            if self.lane is not None and getattr(self.lane, "id", "") != "direct":
+                if getattr(self.lane, "gate", None) is not None:
+                    return self.lane.gate
+        except Exception:
+            pass
+        return REG_GATE
+
+    def report(self, ok: bool, status: Optional[int] = None,
+               retry_after: float = 0.0) -> None:
+        if _byp is None:
+            return
+        try:
+            _byp.PROXY_POOL.report(self.lane, ok, status=status, retry_after=retry_after)
+        except Exception:
+            pass
+
+    def _new_http(self, timeout: float = 10.0):
+        kw = dict(
+            verify=False,
+            follow_redirects=True,
+            timeout=httpx.Timeout(timeout, connect=6.0),
+            headers={"Connection": "keep-alive"},
+        )
+        if self.proxy:
+            kw["proxy"] = self.proxy
+        return httpx.Client(**kw)
 
     def _http(self):
         """SH WEBLAB — one keep-alive client per account flow (cookies survive
         MajorRegister -> MajorLogin, which Garena expects)."""
         with self._hx_lock:
             if self._hx is None:
-                self._hx = httpx.Client(
-                    verify=False,
-                    follow_redirects=True,
-                    timeout=httpx.Timeout(10.0, connect=6.0),
-                    limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
-                    headers={"Connection": "keep-alive"},
-                )
+                self._hx = self._new_http(10.0)
             return self._hx
 
     def close(self):
@@ -579,9 +646,10 @@ class GarenaClient:
         data_str = json.dumps(body, separators=(",", ":"))
         sig = hmac.new(Config.API_SECRET_KEY.encode(), data_str.encode(), hashlib.sha256).hexdigest()
 
+        gate = self.gate
         for att in range(retries):
-            # SH WEBLAB — shared adaptive gate: one pace for ALL orders (no 429 storm)
-            REG_GATE.acquire()
+            # SH WEBLAB V13 — per-lane adaptive gate (falls back to the shared one)
+            gate.acquire()
 
             headers = {
                 "Host": "100067.connect.garena.com",
@@ -600,9 +668,10 @@ class GarenaClient:
                     if uid:
                         self.last_error = ""
                         try:
-                            REG_GATE.success()
+                            gate.success()
                         except Exception:
                             pass
+                        self.report(True, status=200)
                         return int(uid)
                     self.last_error = f"guest:register missing uid: {rj}"
                 elif resp.status_code == 429 or "too_many_requests" in resp.text:
@@ -611,19 +680,22 @@ class GarenaClient:
                         wait_s = max(6.0, min(60.0, float(ra))) if ra else min(22.0, 6.0 * (att + 1))
                     except Exception:
                         wait_s = 8.0 * (att + 1)
-                    # SH WEBLAB — global backoff: every generator thread slows down together
+                    # SH WEBLAB V13 — lane backoff + shared storm brake
                     try:
-                        REG_GATE.rate_limited(wait_s)
+                        gate.rate_limited(wait_s)
                     except Exception:
                         time.sleep(wait_s)
+                    self.report(False, status=429, retry_after=wait_s)
                     self.last_error = f"429 error_too_many_requests (cooldown {wait_s:.0f}s)"
                     if status_cb:
                         status_cb(f"[429 RATE LIMIT] Garena temporary limit, backing off {wait_s:.0f}s...")
                     continue
                 else:
                     self.last_error = f"guest:register HTTP {resp.status_code}: {resp.text[:120]}"
+                    self.report(False, status=resp.status_code)
             except Exception as e:
                 self.last_error = f"guest:register err: {e}"
+                self.report(False)
             time.sleep(0.5 * (att + 1))
         return None
 
@@ -637,7 +709,9 @@ class GarenaClient:
             "client_type": 2,
             "response_type": "token",
         }
+        gate = self.gate
         for att in range(retries):
+            gate.acquire()
             headers = {
                 "Host": "100067.connect.garena.com",
                 "Accept": "application/json",
@@ -652,15 +726,31 @@ class GarenaClient:
                     rj = resp.json()
                     data = rj.get("data", {})
                     if "open_id" in data and "access_token" in data:
+                        try:
+                            gate.success()
+                        except Exception:
+                            pass
+                        self.report(True, status=200)
                         return data
                     self.last_error = f"token:grant bad body: {rj}"
                 elif resp.status_code == 429:
-                    time.sleep(3.0 * (att + 1))
+                    ra = resp.headers.get("Retry-After")
+                    try:
+                        wait_s = max(3.0, min(60.0, float(ra))) if ra else 3.0 * (att + 1)
+                    except Exception:
+                        wait_s = 3.0 * (att + 1)
+                    try:
+                        gate.rate_limited(wait_s)
+                    except Exception:
+                        time.sleep(wait_s)
+                    self.report(False, status=429, retry_after=wait_s)
                     continue
                 else:
                     self.last_error = f"token:grant HTTP {resp.status_code}: {resp.text[:120]}"
+                    self.report(False, status=resp.status_code)
             except Exception as e:
                 self.last_error = f"token:grant err: {e}"
+                self.report(False)
             time.sleep(0.3 * (att + 1))
         return None
 
@@ -698,10 +788,16 @@ class GarenaClient:
                     try:
                         resp = self._http().post(url, headers=hdrs, content=payload, timeout=10.0)
                         if resp.status_code == 429:
+                            ra = resp.headers.get("Retry-After")
                             try:
-                                REG_GATE.rate_limited(3.0)
+                                wait_s = max(3.0, min(60.0, float(ra))) if ra else 3.0
                             except Exception:
-                                time.sleep(3.0)
+                                wait_s = 3.0
+                            try:
+                                self.gate.rate_limited(wait_s)
+                            except Exception:
+                                time.sleep(wait_s)
+                            self.report(False, status=429, retry_after=wait_s)
                             self.last_error = "MajorRegister HTTP 429 (rate limited)"
                             continue
                         if resp.status_code == 200:
@@ -742,7 +838,7 @@ class GarenaClient:
             for rver in _rel_candidates(release_version, host_hdr):
                 hdrs = self._unity_headers(host_hdr, rver)
                 try:
-                    with httpx.Client(verify=False, follow_redirects=True) as hx:
+                    with self._new_http(8.0) as hx:
                         resp = hx.post(url, headers=hdrs, content=payload, timeout=8.0)
                     if resp.status_code == 429:
                         self.last_error = "MajorLogin 429 rate limited"
@@ -803,7 +899,7 @@ class GarenaClient:
         for rver in _rel_candidates(release_version, host_hdr):
             hdrs = self._unity_headers(host_hdr, rver, jwt_token)
             try:
-                with httpx.Client(verify=False, follow_redirects=True) as hx:
+                with self._new_http(6.0) as hx:
                     r = hx.post(url, headers=hdrs, content=payload, timeout=6.0)
                 if r.status_code == 200:
                     _HTTP_REL_OVERRIDE[host_hdr] = rver
@@ -825,7 +921,7 @@ class GarenaClient:
         for rver in _rel_candidates(release_version, host_hdr):
             hdrs = self._unity_headers(host_hdr, rver, auth_token)
             try:
-                with httpx.Client(verify=False, follow_redirects=True) as hx:
+                with self._new_http(6.0) as hx:
                     r = hx.post(url, headers=hdrs, content=payload, timeout=6.0)
                 if r.status_code == 200:
                     _HTTP_REL_OVERRIDE[host_hdr] = rver
@@ -843,7 +939,7 @@ class GarenaClient:
         for rver in _rel_candidates(release_version, host_hdr):
             hdrs = self._unity_headers(host_hdr, rver, jwt_token)
             try:
-                with httpx.Client(verify=False, follow_redirects=True) as hx:
+                with self._new_http(10.0) as hx:
                     resp = hx.post(url, headers=hdrs, content=payload, timeout=10.0)
                 if resp.status_code in (401, 500):
                     continue
@@ -919,7 +1015,20 @@ class AccountGenerator:
         Creates one Free Fire Guest account.
         Defaults to Active mode (active_mode=True) for full OB56 in-game initialization.
         """
-        api = GarenaClient(session)
+        # SH WEBLAB V13 — one sticky ProxyLane for this whole account flow
+        # (register -> token -> MajorRegister -> MajorLogin -> GetLoginData
+        # must all leave through the same exit IP, otherwise Garena flags it).
+        lane = None
+        if _byp is not None:
+            try:
+                lane = _byp.PROXY_POOL.lease(canonical_region(region))
+            except Exception as _e:
+                # SH_PROXY_REQUIRED=1 and no lane -> do NOT leak the VPS IP,
+                # just fail this attempt (the caller retries later).
+                if "required" in str(_e).lower():
+                    return None
+                lane = None
+        api = GarenaClient(session, lane=lane)
 
         def _gd(rj, k):
             if not rj:
@@ -960,16 +1069,36 @@ class AccountGenerator:
                 open_id = tok["open_id"]
                 access_token = tok["access_token"]
                 platform = tok.get("platform", 4)
-                client_ip = random.choice(REGIONAL_IPS.get(eff_region, REGIONAL_IPS["BD"]))
-                device_id = f"Google|{uuid.uuid4()}"
-                dev_tuple = random.choice(DEVICES)
-                _save_device_entry(str(uid), device_id, client_ip, dev_tuple)
-                dev_prof = {
-                    "model": dev_tuple[0],
-                    "system_software": dev_tuple[1],
-                    "gpu_renderer": dev_tuple[2],
-                    "gpu_version": dev_tuple[3],
-                }
+
+                # SH WEBLAB V13 — real exit IP of this lane (so the IP inside the
+                # MajorLogin payload matches the IP Garena actually sees), and a
+                # fresh non-repeating device fingerprint.
+                ip_pool = REGIONAL_IPS.get(eff_region, REGIONAL_IPS["BD"])
+                lane_ip = str(getattr(lane, "exit_ip", "") or "") if lane is not None else ""
+                if lane_ip:
+                    client_ip = lane_ip
+                elif lane is not None and getattr(lane, "url", ""):
+                    client_ip = random.choice(ip_pool)   # proxy unknown exit -> regional guess
+                else:
+                    client_ip = random.choice(ip_pool)
+
+                if _byp is not None:
+                    fp = _byp.DEVICE_POOL.generate(eff_region)
+                    device_id = fp.device_id
+                    dev_tuple = fp.as_tuple()
+                    dev_prof = fp.as_profile()
+                    _save_device_entry(str(uid), device_id, client_ip, dev_tuple,
+                                       device_profile=dev_prof)
+                else:
+                    device_id = f"Google|{uuid.uuid4()}"
+                    dev_tuple = random.choice(DEVICES)
+                    _save_device_entry(str(uid), device_id, client_ip, dev_tuple)
+                    dev_prof = {
+                        "model": dev_tuple[0],
+                        "system_software": dev_tuple[1],
+                        "gpu_renderer": dev_tuple[2],
+                        "gpu_version": dev_tuple[3],
+                    }
 
                 # 3. Payloads & MajorRegister
                 nick = str(custom_name).strip() if custom_name else generate_random_name(prefix)
@@ -1177,12 +1306,28 @@ class AccountGenerator:
                         "bio_status": False,
                     }
 
+                try:
+                    api.report(True, status=200)
+                except Exception:
+                    pass
                 _save_account_record(record, output_filename)
+                try:
+                    api.close()
+                except Exception:
+                    pass
+                if _byp is not None and lane is not None:
+                    _byp.PROXY_POOL.release(lane)
                 return record
 
             except Exception:
                 time.sleep(0.1)
 
+        try:
+            api.close()
+        except Exception:
+            pass
+        if _byp is not None and lane is not None:
+            _byp.PROXY_POOL.release(lane)
         return None
 
     @classmethod
@@ -1226,7 +1371,18 @@ class AccountGenerator:
                 return retry_acc
             return None
 
-        max_workers = min(max(1, count), 4)
+        # SH WEBLAB V13 — was hard-capped at 4 workers. With a proxy pool each
+        # lane has its own pace, so allow SH_GEN_PARALLEL (default 16) workers.
+        if _byp is not None:
+            try:
+                _byp.init_proxies(start_watchdog=True)
+            except Exception:
+                pass
+        try:
+            _par = int(os.environ.get("SH_GEN_PARALLEL", "16"))
+        except Exception:
+            _par = 16
+        max_workers = min(max(1, count), max(1, min(64, _par)))
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             futures = [pool.submit(_worker, idx) for idx in range(1, count + 1)]
             for fut in as_completed(futures):

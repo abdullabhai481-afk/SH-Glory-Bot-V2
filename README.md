@@ -402,3 +402,46 @@ SH_API_USERNAME_AUTH=1
 ```bash
 python3 selftest_v12.py
 ```
+
+
+---
+
+## V13 — Bypass Engine (proxy lanes · device fingerprint · storm brake)
+
+V12-এ তিনটা বড় দুর্বলতা ছিল: প্রোক্সি সাপোর্ট **নেই** (সব রিকোয়েস্ট VPS IP দিয়ে),
+একটাই গ্লোবাল গেট (`REG_GATE`) সব ওয়ার্কার শেয়ার করত, আর `DEVICES`-এ মাত্র **একটা**
+ডিভাইস (samsung SM-E135F) ছিল — `device_profile` পাস হলেও MajorLogin-এ বসত না।
+
+V13-এ নতুন মডিউল `bypass_engine.py`:
+
+- **ProxyPool** — `proxies.txt` / `SH_PROXIES` থেকে অনেক এক্সিট IP (HTTP / SOCKS5),
+  রিজিয়ন ট্যাগ সাপোর্ট (`BD|socks5://u:p@h:p`)। একটা অ্যাকাউন্টের পুরো ফ্লো
+  (register → token → MajorRegister → MajorLogin → GetLoginData) **একই লেন/একই IP** দিয়ে যায়
+  (sticky)। 429 হলে ওই লেন কুলডাউনে যায় (`Retry-After` মানে), ব্যাকগ্রাউন্ড হেলথ-চেকে
+  আসল exit IP বের করে payload-এর `client_ip`-তে বসায়।
+- **LaneGate + StormBrake** — প্রতি প্রোক্সি লেনের আলাদা অ্যাডাপ্টিভ পেস (২০ প্রোক্সি = ২০ লেন),
+  আর 429-এর অনুপাত বাড়লে সব লেন মিলে সাময়িক ব্রেক (429 ঝড় থামায়)।
+- **DevicePool** — ৩৩টা রিয়েলিস্টিক ডিভাইস (Samsung/Xiaomi/Redmi/vivo/OPPO/realme/OnePlus/
+  motorola/TECNO/Infinix/itel/HUAWEI/Nokia) — মডেল, Android ভার্সন, build, GPU, OpenGL,
+  CPU ABI, RAM, DPI, রেজোলিউশন, রিজিয়ন-ম্যাচড ক্যারিয়ার। শেষ ৫০০০ অ্যাকাউন্টের মধ্যে
+  একই কম্বো রিপিট হয় না। `apply_device_to_profile()` দিয়ে MajorLogin-এর ফিল্ড
+  ৮/২৫/১৭/১৮/১৫/১৬/১৪/১২/১৩/১০/৪১/১৯ আসলেই বসে।
+- **generate_batch** এখন `SH_GEN_PARALLEL` (ডিফল্ট 16) ওয়ার্কার — আগে হার্ডকোড 4 ছিল।
+- **নতুন অ্যাডমিন API**:
+  - `GET  /api/v1/admin/bypass` — লেন, গেট, স্টর্ম ব্রেক, ডিভাইস পুল
+  - `POST /api/v1/admin/bypass/reload` — `proxies.txt` / `SH_PROXIES` আবার পড়ে
+  - `POST /api/v1/admin/bypass/check` — এখনই সব প্রোক্সি হেলথ-চেক
+
+সেটআপ:
+
+```bash
+cp proxies.txt.example proxies.txt   # তারপর লেন বসান (4G SOCKS5 সবচেয়ে ভালো)
+python3 bypass_engine.py --status
+python3 bypass_engine.py --check
+python3 selftest_v13.py
+```
+
+বিস্তারিত: `V13_CHANGES.md` · সব env অপশন: `.env.example`
+
+> প্রোক্সি না দিলে V13 আগের মতোই (একই গ্লোবাল গেট) চলবে — একা VPS IP দিয়ে Garena-র
+> লিমিটের চেয়ে জোরে যাওয়া যায় না। লেন যত বেশি + মোবাইল IP, 429 তত কম।

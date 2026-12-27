@@ -33,7 +33,7 @@ import bot_stock as BOT_STOCK
 import store
 
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
-VERSION = "3.1.0"
+VERSION = "3.2.0"
 SERVICE = "SH WEBLAB API"
 
 DEFAULT_HOST = os.environ.get("SH_API_HOST", "0.0.0.0")
@@ -633,6 +633,7 @@ async def api_health(request: web.Request) -> web.Response:
         "realtime": realtime.BUS.stats(),
         "order_slots": {"used": active, "total": core.MAX_ORDER_SLOTS},
         "scheduler": _scheduler_safe(),
+        "bypass": _bypass_brief(),
     })
 
 
@@ -1364,6 +1365,71 @@ async def api_accounting(request: web.Request) -> web.Response:
     })
 
 
+# ---- V13: bypass engine status (admin) ----
+def _bypass_brief() -> dict:
+    """Small summary for /api/v1/health (no admin key needed)."""
+    try:
+        import bypass_engine as _byp
+        snap = _byp.PROXY_POOL.snapshot()
+        return {
+            "proxy_count": snap.get("proxy_count", 0),
+            "ready": snap.get("ready", 0),
+            "direct_fallback": snap.get("direct_fallback", True),
+            "storm_paused": snap.get("storm", {}).get("paused_for", 0.0),
+        }
+    except Exception:
+        return {}
+
+
+def _bypass_safe() -> dict:
+    try:
+        import bypass_engine as _byp
+        return _byp.snapshot()
+    except Exception as e:
+        return {"error": str(e)}
+
+
+async def api_admin_bypass(request: web.Request) -> web.Response:
+    """GET /api/v1/admin/bypass — proxy lanes, gates, storm brake, device pool."""
+    _deny = _require_admin(request)
+    if _deny is not None:
+        return _deny
+    return _json({"ok": True, "bypass": _bypass_safe()})
+
+
+async def api_admin_bypass_reload(request: web.Request) -> web.Response:
+    """POST /api/v1/admin/bypass/reload — re-read proxies.txt / SH_PROXIES."""
+    _deny = _require_admin(request)
+    if _deny is not None:
+        return _deny
+    body = await _read_body(request)
+    extra = body.get("proxies")
+    lines = None
+    if isinstance(extra, list):
+        lines = [str(x) for x in extra if str(x).strip()]
+    elif isinstance(extra, str) and extra.strip():
+        lines = [x.strip() for x in extra.split(",") if x.strip()]
+    try:
+        import bypass_engine as _byp
+        n = _byp.init_proxies(extra_lines=lines, start_watchdog=True)
+    except Exception as e:
+        return _json({"ok": False, "error": "bypass_reload_failed", "message": str(e)}, 500)
+    return _json({"ok": True, "proxy_count": n, "bypass": _bypass_safe()})
+
+
+async def api_admin_bypass_check(request: web.Request) -> web.Response:
+    """POST /api/v1/admin/bypass/check — health-check every proxy lane now."""
+    _deny = _require_admin(request)
+    if _deny is not None:
+        return _deny
+    try:
+        import bypass_engine as _byp
+        res = await asyncio.to_thread(_byp.PROXY_POOL.check_all)
+    except Exception as e:
+        return _json({"ok": False, "error": "bypass_check_failed", "message": str(e)}, 500)
+    return _json({"ok": True, "check": res, "bypass": _bypass_safe()})
+
+
 def _scheduler_safe() -> dict:
     try:
         return core.scheduler_stats()
@@ -1694,6 +1760,13 @@ async def api_ws(request: web.Request) -> web.WebSocketResponse:
 
 # ------------------------- APP FACTORY -------------------------
 async def _on_startup(application: web.Application) -> None:
+    try:
+        import bypass_engine as _byp
+        n = await asyncio.to_thread(_byp.init_proxies, None, True)
+        if n:
+            core._log(f"bypass engine: {n} proxy lane(s) loaded")
+    except Exception as e:
+        core._log(f"bypass engine init skipped: {e}")
     core._load_orders()
     try:
         await core._autoload_saved_teams()
@@ -1776,6 +1849,9 @@ def build_app() -> web.Application:
     r.add_route("DELETE", "/api/v1/admin/pairing/{guild_id}", api_admin_pairing_delete)
     r.add_route("POST", "/api/v1/admin/stock/reclaim", api_admin_stock_reclaim)
     r.add_route("POST", "/api/v1/admin/stock/fill", api_admin_stock_fill)
+    r.add_get("/api/v1/admin/bypass", api_admin_bypass)
+    r.add_route("POST", "/api/v1/admin/bypass/reload", api_admin_bypass_reload)
+    r.add_route("POST", "/api/v1/admin/bypass/check", api_admin_bypass_check)
 
     r.add_get("/api/v1/admin/orders", api_admin_orders)
     r.add_get("/api/v1/admin/guilds", api_admin_guilds)

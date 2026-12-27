@@ -574,3 +574,42 @@ curl -X POST .../api/v1/admin/stock/fill -d '{"count": 20}'
 | `SH_STOCK_RECLAIM_EVERY` | 300 | কত সেকেন্ডে আন-জয়েন্ড রিক্লেইম স্ক্যান |
 | `SH_STOCK_RECLAIM_MAX` | 5000 | এক স্ক্যানে সর্বোচ্চ কতটা |
 | `SH_NEW_MATCH_DELAY` | 2.0 | ম্যাচ শেষের পর পরের সার্চের গ্যাপ (সেকেন্ড) |
+
+
+---
+
+## V13 — Bypass engine (admin)
+
+### GET `/api/v1/admin/bypass`
+Proxy lanes, per-lane gates, storm brake, device pool snapshot.
+
+```json
+{
+  "ok": true,
+  "bypass": {
+    "proxies": {
+      "proxy_count": 8, "alive": 8, "ready": 7, "inflight": 12,
+      "proxy_required": false, "direct_fallback": false,
+      "storm": {"tripped": 0, "paused_for": 0.0, "recent_429_ratio": 0.04},
+      "lanes": [{"proxy": "socks5://1.2.3.4:1080", "region": "BD", "exit_ip": "1.2.3.4",
+                 "ok": 120, "limited": 3, "cooldown": 0.0,
+                 "gate": {"gap": 0.35, "ok": 120, "limited": 3}}]
+    },
+    "devices": {"models": 33, "generated": 420, "recent_window": 5000},
+    "storm": {"tripped": 0, "paused_for": 0.0, "ok": 400, "limited": 17}
+  }
+}
+```
+
+### POST `/api/v1/admin/bypass/reload`
+Re-read `proxies.txt` / `SH_PROXIES`. Optional body:
+
+```json
+{"proxies": "BD|socks5://u:p@1.2.3.4:1080, IND|socks5://u:p@5.6.7.8:1080"}
+```
+
+### POST `/api/v1/admin/bypass/check`
+Health-check every proxy lane now (exit IP + latency); returns per-lane results.
+
+All three require an admin key (`X-API-Key` of an admin user), same as the other
+`/api/v1/admin/*` routes.
