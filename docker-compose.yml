@@ -1,0 +1,18 @@
+services:
+  sh-weblab-api:
+    build: .
+    container_name: sh-weblab-api
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      SH_API_HOST: 0.0.0.0
+      SH_API_PORT: "8080"
+      PYTHONUNBUFFERED: "1"
+    # API key: put SH_API_KEY here or in .env (env_file below)
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      # persist orders, teams, cache and api_key.txt on the host
+      - ./:/app

@@ -1,0 +1,737 @@
+openapi: 3.0.3
+info:
+  title: SH WEBLAB API
+  version: "3.1.0"
+  description: >
+    Free Fire Guild Glory engine API. Start glory orders (region + guild ID +
+    squad mode + bot count), check whether a guild exists, and track running
+    orders. Everything runs headless on the VPS — the phone does not need to
+    stay online.
+servers:
+  - url: http://YOUR_VPS_IP:8080
+    description: Your VPS (default port 8080)
+security:
+  - ApiKeyHeader: []
+  - ApiKeyQuery: []
+
+paths:
+  /api/v1/health:
+    get:
+      summary: Server health
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Health"
+
+  /api/v1/regions:
+    get:
+      summary: Supported regions, modes and limits
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: {type: boolean}
+                  regions:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        code: {type: string}
+                        name: {type: string}
+                  modes:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        name: {type: string}
+                        team_size: {type: integer}
+                  limits:
+                    type: object
+                    properties:
+                      max_bots_per_order: {type: integer}
+                      max_order_slots: {type: integer}
+
+  /api/v1/orders:
+    post:
+      summary: Start a glory order
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateOrderRequest"
+      responses:
+        "201":
+          description: Order queued
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: {type: boolean}
+                  message: {type: string}
+                  order: {$ref: "#/components/schemas/Order"}
+        "400":
+          description: Invalid input
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "503":
+          description: All order slots busy
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+    get:
+      summary: List orders
+      parameters:
+        - name: status
+          in: query
+          schema: {type: string, enum: [all, active, running, starting, queued, error, stopped]}
+        - name: limit
+          in: query
+          schema: {type: integer, default: 50, maximum: 400}
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: {type: boolean}
+                  count: {type: integer}
+                  orders:
+                    type: array
+                    items: {$ref: "#/components/schemas/Order"}
+
+  /api/v1/orders/{id}:
+    get:
+      summary: Order detail (with bots and logs)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: integer}
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: {type: boolean}
+                  order: {$ref: "#/components/schemas/OrderDetail"}
+        "404":
+          description: Not found
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+    delete:
+      summary: Stop an order (same as POST /stop)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: integer}
+      responses:
+        "200":
+          description: Stopped
+
+  /api/v1/orders/{id}/stop:
+    post:
+      summary: Stop an order and all of its bots
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: integer}
+      responses:
+        "200":
+          description: Stopped
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: {type: boolean}
+                  message: {type: string}
+                  order: {$ref: "#/components/schemas/Order"}
+        "404":
+          description: Not found
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /api/v1/guild/{guild_id}:
+    get:
+      summary: Check if a guild exists + guild info
+      parameters:
+        - name: guild_id
+          in: path
+          required: true
+          schema: {type: string}
+        - name: region
+          in: query
+          schema: {type: string, default: BD}
+        - name: refresh
+          in: query
+          schema: {type: string, enum: ["1", "true", "0"]}
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: {type: boolean}
+                  guild_id: {type: string}
+                  region: {type: string}
+                  exists: {type: boolean}
+                  checked_at: {type: integer}
+                  guild:
+                    nullable: true
+                    allOf:
+                      - $ref: "#/components/schemas/Guild"
+        "400":
+          description: Invalid guild_id
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /api/v1/guild/check:
+    post:
+      summary: Check if a guild exists (POST variant)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [guild_id]
+              properties:
+                guild_id: {type: string}
+                region: {type: string, default: BD}
+                refresh: {type: boolean}
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: {type: boolean}
+                  guild_id: {type: string}
+                  region: {type: string}
+                  exists: {type: boolean}
+                  guild:
+                    nullable: true
+                    allOf:
+                      - $ref: "#/components/schemas/Guild"
+
+  /api/v1/stats:
+    get:
+      summary: Global engine stats
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: {type: boolean}
+                  stats:
+                    type: object
+                    properties:
+                      uptime_seconds: {type: integer}
+                      bots: {type: integer}
+                      online: {type: integer}
+                      playing: {type: integer}
+                      joined: {type: integer}
+                      matches: {type: integer}
+                      active_matches: {type: integer}
+                      glory_gained: {type: integer}
+                      guild_total_glory: {type: integer}
+                      order_slots:
+                        type: object
+                        properties:
+                          used: {type: integer}
+                          total: {type: integer}
+
+  /api/v1/logs:
+    get:
+      summary: Recent engine logs
+      parameters:
+        - name: limit
+          in: query
+          schema: {type: integer, default: 50, maximum: 300}
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: {type: boolean}
+                  count: {type: integer}
+                  logs:
+                    type: array
+                    items: {type: string}
+
+  /api/v1/guilds:
+    get:
+      summary: "Current user's guilds (admin: all guilds) with live numbers"
+      parameters:
+        - name: active
+          in: query
+          schema: {type: string, enum: ["0", "1"]}
+        - name: refresh
+          in: query
+          schema: {type: string, enum: ["0", "1"]}
+        - name: limit
+          in: query
+          schema: {type: integer, default: 200, maximum: 2000}
+        - name: offset
+          in: query
+          schema: {type: integer, default: 0}
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: {type: boolean}
+                  count: {type: integer}
+                  total: {type: integer}
+                  guilds:
+                    type: array
+                    items: {type: object}
+
+  /api/v1/guilds/{guild_id}:
+    get:
+      summary: One guild — live guild info + bots + orders + accounting
+      parameters:
+        - name: guild_id
+          in: path
+          required: true
+          schema: {type: string}
+        - name: refresh
+          in: query
+          schema: {type: string, enum: ["0", "1"]}
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: {type: boolean}
+                  guild_id: {type: string}
+                  exists: {type: boolean}
+                  guild: {type: object}
+                  bots:
+                    type: array
+                    items: {type: object}
+                  orders:
+                    type: array
+                    items: {type: object}
+                  accounting: {type: object}
+
+  /api/v1/accounting:
+    get:
+      summary: Accurate per-user accounting (bots, matches, glory per guild)
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: {type: boolean}
+                  totals: {type: object}
+                  guilds_total: {type: integer}
+                  guilds:
+                    type: array
+                    items: {type: object}
+
+  /api/v1/admin/overview:
+    get:
+      summary: "Admin — whole-server overview"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: {type: object}
+
+  /api/v1/admin/users:
+    get:
+      summary: "Admin — list all users (with role + api_key)"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: {type: object}
+    post:
+      summary: "Admin — create a user with role"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                username: {type: string}
+                password: {type: string}
+                role: {type: string, enum: [user, admin]}
+      responses:
+        "201":
+          description: Created
+
+  /api/v1/admin/users/{username}:
+    get:
+      summary: "Admin — full data of one user"
+      parameters:
+        - name: username
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: {type: object}
+    post:
+      summary: "Admin — update user (active / role / password / rotate_key)"
+      parameters:
+        - name: username
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: {type: object}
+    delete:
+      summary: "Admin — delete a user"
+      parameters:
+        - name: username
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: {type: object}
+
+  /api/v1/admin/orders:
+    get:
+      summary: "Admin — all orders (filter owner / status)"
+      parameters:
+        - name: owner
+          in: query
+          schema: {type: string}
+        - name: status
+          in: query
+          schema: {type: string}
+        - name: limit
+          in: query
+          schema: {type: integer, default: 200}
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: {type: object}
+
+  /api/v1/admin/guilds:
+    get:
+      summary: "Admin — all guilds (filter owner / active)"
+      parameters:
+        - name: owner
+          in: query
+          schema: {type: string}
+        - name: active
+          in: query
+          schema: {type: string}
+        - name: limit
+          in: query
+          schema: {type: integer, default: 500}
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: {type: object}
+
+  /api/v1/stock:
+    get:
+      summary: Bot stock accounting (available / joined / failed, with names)
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, default: 300 }
+      responses:
+        '200':
+          description: Stock snapshot
+  /api/v1/admin/stock:
+    get:
+      summary: Admin full stock snapshot (all buckets + items)
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, default: 500 }
+      responses:
+        '200':
+          description: Stock snapshot
+
+  /api/v1/admin/pairing:
+    get:
+      summary: Admin — every saved squad pairing (who plays with whom)
+      parameters:
+        - name: guild_id
+          in: query
+          schema: {type: string}
+      responses:
+        '200':
+          description: Pairing list (or one guild when guild_id is given)
+    post:
+      summary: Admin — save a pairing and (optionally) apply it right away
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/PairingRequest"}
+      responses:
+        '200':
+          description: Pairing applied (groups rebuilt, bots restarted)
+        '400':
+          description: Invalid teams / guild_id
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        '403':
+          description: Admin role required
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+  /api/v1/admin/pairing/{guild_id}:
+    get:
+      summary: Admin — pairing + current bots of the guild
+      parameters:
+        - name: guild_id
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        '200':
+          description: Pairing + bots (uid / name / account_id / group_id)
+    delete:
+      summary: Admin — forget the guild's pairing
+      parameters:
+        - name: guild_id
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        '200':
+          description: Deleted
+  /api/v1/admin/pairing/{guild_id}/apply:
+    post:
+      summary: Admin — re-apply the saved pairing
+      parameters:
+        - name: guild_id
+          in: path
+          required: true
+          schema: {type: string}
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                restart: {type: boolean, default: true}
+      responses:
+        '200':
+          description: Pairing applied
+  /api/v1/admin/stock/reclaim:
+    post:
+      summary: Admin — every bot that is in NO guild goes back into the stock
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                dry_run: {type: boolean, default: false}
+                limit: {type: integer, maximum: 5000}
+      responses:
+        '200':
+          description: Reclaim result + stock snapshot
+  /api/v1/admin/stock/fill:
+    post:
+      summary: Admin — build N stock bots right now
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                count: {type: integer, default: 10, maximum: 500}
+      responses:
+        '200':
+          description: Started count + stock snapshot
+
+components:
+  securitySchemes:
+    ApiKeyHeader:
+      type: apiKey
+      in: header
+      name: X-API-Key
+    ApiKeyQuery:
+      type: apiKey
+      in: query
+      name: key
+
+  schemas:
+    Error:
+      type: object
+      properties:
+        ok: {type: boolean, example: false}
+        error: {type: string, example: invalid_guild_id}
+        message: {type: string}
+
+    Health:
+      type: object
+      properties:
+        ok: {type: boolean}
+        service: {type: string}
+        version: {type: string}
+        uptime_seconds: {type: integer}
+        time: {type: integer}
+        auth_required: {type: boolean}
+        order_slots:
+          type: object
+          properties:
+            used: {type: integer}
+            total: {type: integer}
+
+    CreateOrderRequest:
+      type: object
+      required: [region, guild_id]
+      properties:
+        region: {type: string, example: BD}
+        guild_id: {type: string, example: "1234567890"}
+        mode: {type: string, enum: [SQUAD, SOLO, DUO], default: SQUAD}
+        team_size: {type: integer, minimum: 1, maximum: 4}
+        bots: {type: integer, minimum: 1, maximum: 55, description: How many bots to put into the guild. Omit for auto-fill.}
+        auto_fill: {type: boolean, description: After "bots" is reached, keep filling until the guild is full.}
+        client_id: {type: string}
+        name_prefix: {type: string, maxLength: 10, description: V12 — bots of this order are named <prefix><random4> (e.g. Rakib7K2Q).}
+        teams: {type: array, description: 'V12 — pairing for this guild: [["uid1","uid2"], {"name":"B","bots":["..."]}]', items: {type: object}}
+        auto_pair: {type: boolean, default: true, description: V12 — apply the guild pairing automatically as soon as the bots are in.}
+
+    PairingRequest:
+      type: object
+      required: [guild_id, teams]
+      properties:
+        guild_id: {type: string, example: "1234567890"}
+        region: {type: string, example: BD}
+        team_size: {type: integer, minimum: 1, maximum: 4, default: 4}
+        teams:
+          type: array
+          description: Teams of bots (uid / account_id / nickname; name prefix works too)
+          items: {type: object}
+        apply: {type: boolean, default: true, description: Rebuild squads now}
+        restart: {type: boolean, default: true, description: Relaunch the bots on their new groups}
+
+    Order:
+      type: object
+      properties:
+        id: {type: integer}
+        region: {type: string}
+        guild_id: {type: string}
+        mode: {type: string}
+        team_size: {type: integer}
+        requested_bots: {type: integer, nullable: true}
+        auto_fill: {type: boolean}
+        bots: {type: integer}
+        target_bots: {type: integer}
+        status: {type: string, enum: [queued, starting, running, stopped, error]}
+        client_id: {type: string}
+        created_at: {type: number}
+        age_seconds: {type: integer}
+        error: {type: string}
+        guild:
+          type: object
+          properties:
+            members: {type: integer}
+            capacity: {type: integer}
+            free_slots: {type: integer}
+            total_glory: {type: integer}
+            glory_gained: {type: integer}
+
+    OrderDetail:
+      allOf:
+        - $ref: "#/components/schemas/Order"
+        - type: object
+          properties:
+            bots_detail:
+              type: array
+              items:
+                type: object
+                properties:
+                  uid: {type: string}
+                  account_id: {type: string}
+                  nickname: {type: string}
+                  status: {type: string}
+                  matches: {type: integer}
+                  in_guild: {type: boolean}
+            logs:
+              type: array
+              items: {type: string}
+
+    Guild:
+      type: object
+      properties:
+        guild_id: {type: string}
+        name: {type: string}
+        region: {type: string}
+        level: {type: integer}
+        members: {type: integer}
+        capacity: {type: integer}
+        free_slots: {type: integer}
+        total_glory: {type: integer}
+        weekly_glory: {type: integer}
+        captain_uid: {type: integer}
+        slogan: {type: string}
+        honor_points: {type: integer}
