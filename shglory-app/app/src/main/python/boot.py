@@ -131,8 +131,6 @@ def dashboard():
     for o in _orders():
         guild = o.get("guild") or {}
         stats["guilds"][o["guild_id"]] = guild
-        if o.get("status") == "error":
-            continue
         o.update(info=None, bots_detail=[], logs=[])
         if o.get("status") in ACTIVE:
             one = _call("GET", "/orders/%s" % o["id"]).get("order", {})
@@ -156,7 +154,7 @@ def dashboard():
 
 def create(order_json):
     o = json.loads(order_json)
-    res = _call("POST", "/orders", {k: o[k] for k in ("guild_id", "region", "mode", "bots")})
+    res = _call("POST", "/orders", dict({k: o[k] for k in ("guild_id", "region", "mode", "bots")}, skip_guild_check="1"))
     if res.get("ok"):
         until = _until()
         until[str(res["order"]["id"])] = int(time.time()) + int(o["hours"]) * 3600
