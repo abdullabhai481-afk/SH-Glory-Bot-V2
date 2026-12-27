@@ -4,7 +4,7 @@ on:
   push:
     paths: ['testapp/**', '.github/workflows/test-apk.yml']
 permissions:
-  contents: read
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -20,7 +20,8 @@ jobs:
         run: cp ./*_pb2.py testapp/app/src/main/python/
       - name: Build
         run: gradle -p testapp :app:assembleDebug --no-daemon --stacktrace
-      - uses: actions/upload-artifact@v4
-        with:
-          name: test-apk
-          path: testapp/app/build/outputs/apk/debug/app-debug.apk
+      - name: Release APK
+        working-directory: ${{ github.workspace }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create test-${{ github.run_number }} testapp/app/build/outputs/apk/debug/app-debug.apk --title "Test APK" --notes test
